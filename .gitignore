@@ -1,0 +1,26 @@
+# IntelliJ / Android Studio
+*.iml
+.idea/
+.gradle/
+build/
+
+# local properties
+/local.properties
+
+# Android
+/captures
+.externalNativeBuild
+.cxx
+
+# Mac
+.DS_Store
+
+# Gradle
+.gradle
+build/
+
+# Generated native files
+/local.properties
+
+# Others
+/local.properties
