@@ -15,6 +15,7 @@ data class Message(
     val isUser: Boolean,
     val image: Bitmap? = null
 )
+
 @HiltViewModel
 class VoiceAssistantViewModel @Inject constructor(
     private val geminiRepository: GeminiRepository,
@@ -37,44 +38,59 @@ class VoiceAssistantViewModel @Inject constructor(
     fun startListeningForWakeWord() { _isListeningForWakeWord.value = true }
     fun stopListeningForWakeWord() { _isListeningForWakeWord.value = false }
 
-// In VoiceAssistantViewModel.kt
+    /** Helper to append a message in a single place (keeps code concise) */
+    private fun addMessage(message: Message) {
+        _messages.value = _messages.value + message
+    }
+
+    /**
+     * Clear the in-memory conversation history.
+     * If you later persist history to Room/DataStore, update this method to clear persisted data too.
+     */
+    fun clearHistory() {
+        _messages.value = emptyList()
+    }
 
     fun processInput(input: String, tts: TextToSpeech) {
         viewModelScope.launch {
             stopListeningForWakeWord()
-            _messages.value = _messages.value + Message(input, true)
+            addMessage(Message(input, true))
             _isLoading.value = true
 
-            // --- THIS IS THE NEW, SMARTER LOGIC ---
-            // 1. Define keywords that trigger our special functions.
-            val toolKeywords = listOf("open", "launch", "start", "call", "dial", "search", "find", "look up", "alarm", "timer", "wake me")
+            // --- Smart routing to tools or direct answer ---
+            val toolKeywords = listOf(
+                "open", "launch", "start", "call", "dial",
+                "search", "find", "look up", "alarm", "timer", "wake me"
+            )
 
-            // 2. Check if the user's input contains any of these keywords.
-            val isToolRequest = toolKeywords.any { keyword -> input.lowercase().contains(keyword) }
+            val isToolRequest = toolKeywords.any { keyword ->
+                input.lowercase().contains(keyword)
+            }
 
-            // 3. Call the API with or without tools based on the check.
-            val response: GeminiResponse
-            if (isToolRequest) {
-                // If it's a tool request, enable function calling.
-                response = geminiRepository.generateContent(_messages.value, enableTools = true)
-            } else {
-                // Otherwise, it's a general question. Disable tools to get a direct answer.
-                response = geminiRepository.generateContent(_messages.value, enableTools = false)
+            val response: GeminiResponse = try {
+                if (isToolRequest) {
+                    geminiRepository.generateContent(_messages.value, enableTools = true)
+                } else {
+                    geminiRepository.generateContent(_messages.value, enableTools = false)
+                }
+            } catch (e: Exception) {
+                GeminiResponse.ErrorResponse("API error: ${e.localizedMessage}")
             }
 
             handleGeminiResponse(response, tts)
         }
     }
-    // Add this new function to your VoiceAssistantViewModel class
 
     fun processImageInput(prompt: String, image: Bitmap, tts: TextToSpeech) {
         viewModelScope.launch {
             stopListeningForWakeWord()
-            // --- FIX IS HERE ---
-            // Add the image to the Message object
-            _messages.value = _messages.value + Message("$prompt (with image)", true, image)
+            addMessage(Message("$prompt (with image)", true, image))
             _isLoading.value = true
-            val response = geminiRepository.generateContentWithImage(prompt, image)
+            val response = try {
+                geminiRepository.generateContentWithImage(prompt, image)
+            } catch (e: Exception) {
+                GeminiResponse.ErrorResponse("API error: ${e.localizedMessage}")
+            }
             handleGeminiResponse(response, tts)
         }
     }
@@ -88,39 +104,39 @@ class VoiceAssistantViewModel @Inject constructor(
                 val functionName = response.name
                 val knownFunctions = listOf("setAlarm", "openApp", "callContact", "searchWeb")
 
-                // Check if the function is one we have defined
                 if (functionName in knownFunctions) {
-                    // --- This is the logic for KNOWN functions ---
-                    // 1. Add model's function call turn to history
+                    // record the function call
                     val functionCallText = "FunctionCall:${response.name}:${response.args}"
-                    _messages.value = _messages.value + Message(functionCallText, false)
+                    addMessage(Message(functionCallText, false))
 
-                    // 2. Execute the function
+                    // execute
                     val functionResult = executeFunction(functionName, response.args)
 
-                    // 3. Add the tool's result turn to history
-                    _messages.value = _messages.value + Message("Tool Result: $functionName: $functionResult", false)
+                    // record tool result
+                    addMessage(Message("Tool Result: $functionName: $functionResult", false))
 
-                    // 4. Call API again for the final text response
-                    val finalApiResponse = geminiRepository.generateContent(_messages.value, enableTools = true)
+                    // re-query for a final text response
+                    val finalApiResponse = try {
+                        geminiRepository.generateContent(_messages.value, enableTools = true)
+                    } catch (e: Exception) {
+                        GeminiResponse.ErrorResponse("API error: ${e.localizedMessage}")
+                    }
                     handleGeminiResponse(finalApiResponse, tts)
                 } else {
-                    // --- This is the NEW fallback logic for UNKNOWN functions ---
+                    // fallback for unknown functions
                     _isLoading.value = true
-
-                    // Find the original user message that caused the confusion
                     val originalUserMessage = _messages.value.lastOrNull { it.isUser }
-
                     if (originalUserMessage != null) {
-                        // Call the API again with ONLY the user's message and with tools DISABLED
-                        val fallbackResponse = geminiRepository.generateContent(
-                            history = listOf(originalUserMessage),
-                            enableTools = false
-                        )
-                        // Process the new response, which will be simple text
+                        val fallbackResponse = try {
+                            geminiRepository.generateContent(
+                                history = listOf(originalUserMessage),
+                                enableTools = false
+                            )
+                        } catch (e: Exception) {
+                            GeminiResponse.ErrorResponse("API error: ${e.localizedMessage}")
+                        }
                         handleGeminiResponse(fallbackResponse, tts)
                     } else {
-                        // Fallback if no user message is found for some reason
                         addFinalResponse("I got confused. Could you please ask again?", tts)
                     }
                 }
@@ -132,19 +148,27 @@ class VoiceAssistantViewModel @Inject constructor(
     }
 
     private fun executeFunction(name: String, args: org.json.JSONObject): String {
-        return when (name) {
-            "setAlarm" -> commandExecutor.setAlarm(args)
-            "openApp" -> commandExecutor.openApp(args)
-            "callContact" -> commandExecutor.callContact(args)
-            "searchWeb" -> commandExecutor.searchWeb(args)
-            else -> "Unknown function: $name" // This will now rarely be seen by the user
+        return try {
+            when (name) {
+                "setAlarm" -> commandExecutor.setAlarm(args)
+                "openApp" -> commandExecutor.openApp(args)
+                "callContact" -> commandExecutor.callContact(args)
+                "searchWeb" -> commandExecutor.searchWeb(args)
+                else -> "Unknown function: $name"
+            }
+        } catch (e: Exception) {
+            "Error executing function: ${e.localizedMessage}"
         }
     }
 
     private fun addFinalResponse(text: String, tts: TextToSpeech) {
         _isLoading.value = false
-        _messages.value = _messages.value + Message(text, false)
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
+        addMessage(Message(text, false))
+        try {
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
+        } catch (e: Exception) {
+            // TTS might throw on some devices — ignore so UI still updates
+        }
         startListeningForWakeWord()
     }
 }
